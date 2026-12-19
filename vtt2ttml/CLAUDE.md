@@ -8,6 +8,12 @@ WebVTT subtitle converter. Supports TTML and ASS output.
 go build -o vtt2ttml .
 ```
  
+Static Linux build (e.g. to mount into a container):
+
+```bash
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -ldflags='-s -w' -o vtt2ttml-linux-amd64 .
+```
+
 ## Usage
  
 ```
@@ -24,6 +30,7 @@ Format is auto-detected from the output file extension (`.ttml`/`.dfxp` → TTML
 | `converter.go` | `VTTFile` → TTML XML |
 | `converter_ass.go` | `VTTFile` → ASS text |
 | `main.go` | CLI wiring (`flag`, file I/O) |
+| `scripts/nebula-vtt-to-sdh-ass.sh` | nebula-sonarr-proxy `post_download.scripts` hook (POSIX sh): each `*.vtt` argument → `<name>.sdh.ass` next to it (`X.en.vtt` → `X.en.sdh.ass`); other arguments (the video) are ignored. Finds the tool via `$VTT2TTML`, then a `vtt2ttml` next to the script, then `$PATH`. Writes to a temp file then renames; exits 1 if any conversion fails. Needs `nebula.save_subtitles: true` in the proxy. |
  
 ## WebVTT features handled
  
