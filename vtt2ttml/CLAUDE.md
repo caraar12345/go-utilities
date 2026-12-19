@@ -46,6 +46,7 @@ Format is auto-detected from the output file extension (`.ttml`/`.dfxp` → TTML
  
 - PlayRes: 1920×1080. `\pos` coordinates scale with this.
 - Colours are BGR (`#RRGGBB` → `&H00BBGGRR&`).
-- The dominant style of a Dialogue line is the top-level `<v>` voice with the most text, preferring voices whose style isn't bold (bold voices are usually speaker labels like `<v ID>SAM:</v>`); ties go to the first. Other voices in the same cue get inline overrides that set their own colour/bold/italic and restore the line state afterwards (`\b0`/`\i0` are emitted too, never `{\r}`). Voice spans *replace* the line style; `<c.class>` spans layer on top; explicit `<b>`/`<i>` ancestors are kept.
+- The dominant style of a Dialogue line is the top-level `<v>` voice with the most text, preferring voices whose style isn't bold (bold voices are usually speaker labels like `<v ID>SAM:</v>`); ties go to the first.
+- Goal: match how a WebVTT renderer would show the cue. `renderNodesASS` flattens the cue into styled runs (`collectRunsASS`), then emits an override block only where formatting changes between runs (both directions: `\b0`/`\i0`/`\u0`, never `{\r}`); whitespace-only runs never trigger an override, and no trailing close tags are written. Cascade: text outside any `<v>` (e.g. the `- ` dialogue dash) is unstyled default white even on a coloured voice's line; each `<v>` *replaces* colour/bold/italic with its own style (unstyled voice → white); `<c.class>`, `<b>`, `<i>`, `<u>` layer on top, and explicit `<b>`/`<i>` survive into nested voices.
 - Regression test: `go test ./...` (`converter_ass_test.go`).
 - `line:90%` (default) uses the style's `MarginV=30` with no position override. All other `line:X%` values become `{\an8\pos(960,Y)}`.

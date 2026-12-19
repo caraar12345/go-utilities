@@ -138,6 +138,12 @@ func textLen(nodes []Node) int {
 
 // renderNodesASS produces the ASS Text field for a cue, including any leading
 // positioning/alignment override block derived from cue settings.
+//
+// The cue tree is first flattened into styled runs (collectRunsASS), then
+// written out with an override block only where the formatting changes
+// between consecutive runs. This mirrors WebVTT's cascade (text outside any
+// <v> is unstyled, each voice has its own style, <c>/<b>/<i>/<u> layer on
+// top) without the redundant open/close pairs a nested walk would produce.
 func renderNodesASS(nodes []Node, dominant string, styles, classes map[string]CueStyle, settings CueSettings) string {
 	var b strings.Builder
 
@@ -145,26 +151,45 @@ func renderNodesASS(nodes []Node, dominant string, styles, classes map[string]Cu
 		b.WriteString(pre)
 	}
 
-	state := formatState{color: lineStyleColor(dominant, styles)}
+	// The Dialogue line's style is the dominant voice (or Default).
+	line := formatState{color: lineStyleColor(dominant, styles)}
 	if st, ok := styles[dominant]; ok {
-		state.bold = st.Bold
-		state.italic = st.Italic
+		line.bold = st.Bold
+		line.italic = st.Italic
 	}
-	renderNodesASSInner(&b, nodes, dominant, styles, classes, state)
+
+	var runs []styledRun
+	collectRunsASS(&runs, nodes, styles, classes, formatState{color: line.color}, false)
+
+	cur := line
+	for _, r := range runs {
+		// Whitespace (spaces, line breaks) looks the same in any style, so it
+		// never forces an override; it rides along with the current state.
+		if strings.TrimSpace(r.text) != "" {
+			b.WriteString(diffOverride(cur, r.state))
+			cur = r.state
+		}
+		b.WriteString(escapeASSText(r.text))
+	}
 	return b.String()
 }
 
-// formatState tracks the currently-active formatting so a span can restore the
-// exact outer state when it closes, instead of emitting broad resets like {\r}
-// that wipe surrounding <b>/<i>/<u>/colour state.
+// formatState is the effective formatting of a run of cue text.
 type formatState struct {
-	color  string // active ASS primary colour, e.g. "&H00FFFFFF&"
-	bold   bool   // effective bold (line style, voice/class style or <b>)
-	italic bool   // effective italic (line style, voice/class style or <i>)
+	color     string // ASS primary colour, e.g. "&H00FFFFFF&"
+	bold      bool   // effective bold (voice/class style or <b>)
+	italic    bool   // effective italic (voice/class style or <i>)
+	underline bool   // <u>
 	// tagBold/tagItalic record explicit <b>/<i> ancestors. A voice span
-	// replaces the line style's bold/italic but must keep these.
+	// replaces bold/italic from styles but must keep these.
 	tagBold   bool
 	tagItalic bool
+}
+
+// styledRun is a piece of cue text with the formatting it should render in.
+type styledRun struct {
+	state formatState
+	text  string
 }
 
 // cueSettingsOverride renders the ASS override block for the cue's line/position/align
@@ -214,8 +239,7 @@ func alignHorizontal(a string) int {
 	}
 }
 
-// lineStyleColor returns the ASS primary colour for the Dialogue line's style,
-// used to restore colour after a voice/class override.
+// lineStyleColor returns the ASS primary colour for the Dialogue line's style.
 func lineStyleColor(dominant string, styles map[string]CueStyle) string {
 	if dominant != "" {
 		if s, ok := styles[dominant]; ok {
@@ -225,68 +249,46 @@ func lineStyleColor(dominant string, styles map[string]CueStyle) string {
 	return "&H00FFFFFF&"
 }
 
-// renderNodesASSInner walks the cue AST emitting ASS override tags. The state
-// struct tracks active colour/bold/italic so a closing span can restore exactly
-// the outer formatting instead of issuing a broad {\r} reset.
-func renderNodesASSInner(
-	b *strings.Builder,
-	nodes []Node,
-	dominant string,
-	styles, classes map[string]CueStyle,
-	state formatState,
-) {
+// collectRunsASS walks the cue AST, appending each text node with the
+// formatting WebVTT would give it. inVoice reports whether the walk is inside
+// a <v> span: text outside every voice gets the unstyled default (white,
+// regular), as a WebVTT renderer would show it, even when the Dialogue line's
+// style is a coloured voice.
+func collectRunsASS(runs *[]styledRun, nodes []Node, styles, classes map[string]CueStyle, state formatState, inVoice bool) {
 	for _, node := range nodes {
 		switch n := node.(type) {
 		case *TextNode:
-			b.WriteString(escapeASSText(n.Text))
+			s := state
+			if !inVoice {
+				s = voiceState(CueStyle{}, state)
+			}
+			*runs = append(*runs, styledRun{state: s, text: n.Text})
 
 		case *TagNode:
+			inner := state
 			switch n.Tag {
 			case "v":
-				// A voice span sets its own colour/bold/italic rather than
-				// layering on top of the line's (dominant voice) style:
-				// sibling voices in one cue don't inherit from each other.
-				// For the dominant voice this resolves to the line style, so
-				// nothing is emitted.
-				inner := voiceState(styles[n.Voice], state)
-				writeSpan(b, state, inner, func(inner formatState) {
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, inner)
-				})
+				// A voice sets its own colour/bold/italic: sibling voices in
+				// one cue don't inherit from each other.
+				collectRunsASS(runs, n.Children, styles, classes, voiceState(styles[n.Voice], state), true)
+				continue
 			case "c":
-				style, ok := mergeClassStyles(n.Classes, classes)
-				if !ok {
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, state)
-					break
+				if style, ok := mergeClassStyles(n.Classes, classes); ok {
+					if style.Color != "" {
+						inner.color = rgbToASS(style.Color)
+					}
+					inner.bold = inner.bold || style.Bold
+					inner.italic = inner.italic || style.Italic
 				}
-				inner := state
-				if style.Color != "" {
-					inner.color = rgbToASS(style.Color)
-				}
-				inner.bold = state.bold || style.Bold
-				inner.italic = state.italic || style.Italic
-				writeSpan(b, state, inner, func(inner formatState) {
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, inner)
-				})
 			case "i":
-				inner := state
 				inner.italic, inner.tagItalic = true, true
-				writeSpan(b, state, inner, func(inner formatState) {
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, inner)
-				})
 			case "b":
-				inner := state
 				inner.bold, inner.tagBold = true, true
-				writeSpan(b, state, inner, func(inner formatState) {
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, inner)
-				})
 			case "u":
-				b.WriteString("{\\u1}")
-				renderNodesASSInner(b, n.Children, dominant, styles, classes, state)
-				b.WriteString("{\\u0}")
-			default:
-				// ruby, rt, lang — pass children through.
-				renderNodesASSInner(b, n.Children, dominant, styles, classes, state)
+				inner.underline = true
 			}
+			// ruby, rt, lang and unstyled classes pass children through.
+			collectRunsASS(runs, n.Children, styles, classes, inner, inVoice)
 		}
 	}
 }
@@ -329,16 +331,6 @@ func voiceState(style CueStyle, outer formatState) formatState {
 	return inner
 }
 
-// writeSpan emits the overrides that move from outer to inner formatting, runs
-// body, then emits the overrides that restore outer. Attributes are switched in
-// both directions (\b1 and \b0), so a non-bold span inside a bold line style
-// really is non-bold.
-func writeSpan(b *strings.Builder, outer, inner formatState, body func(inner formatState)) {
-	b.WriteString(diffOverride(outer, inner))
-	body(inner)
-	b.WriteString(diffOverride(inner, outer))
-}
-
 // diffOverride renders the ASS override block that changes from to to.
 // Returns "" when nothing differs.
 func diffOverride(from, to formatState) string {
@@ -351,6 +343,9 @@ func diffOverride(from, to formatState) string {
 	}
 	if to.italic != from.italic {
 		o.WriteString(map[bool]string{true: "\\i1", false: "\\i0"}[to.italic])
+	}
+	if to.underline != from.underline {
+		o.WriteString(map[bool]string{true: "\\u1", false: "\\u0"}[to.underline])
 	}
 	if o.Len() == 0 {
 		return ""
