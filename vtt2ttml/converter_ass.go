@@ -57,7 +57,7 @@ func ConvertToASS(vtt *VTTFile) ([]byte, error) {
 		start := formatDurationASS(cue.Start)
 		end := formatDurationASS(cue.End)
 
-		dominant := dominantVoice(cue.Nodes)
+		dominant := dominantVoice(cue.Nodes, vtt.Styles)
 		styleName := "Default"
 		if dominant != "" {
 			if _, ok := vtt.Styles[dominant]; ok {
@@ -92,14 +92,48 @@ func writeASSStyle(buf *bytes.Buffer, name, primaryColour string, bold, italic b
 	)
 }
 
-// dominantVoice returns the first voice tag name at the top level of the node list.
-func dominantVoice(nodes []Node) string {
+// dominantVoice picks the voice used as the Dialogue line's style: the top-level
+// voice tag carrying the most text, preferring voices whose style isn't bold
+// (bold voices are typically speaker labels), with ties going to the first.
+// This stops a short label such as `<v ID>SAM:</v>` from styling the whole
+// line, which matters for players with limited inline-override support.
+func dominantVoice(nodes []Node, styles map[string]CueStyle) string {
+	best, bestLen := "", -1
+	lengths := map[string]int{}
+	var order []string
 	for _, n := range nodes {
 		if tn, ok := n.(*TagNode); ok && tn.Tag == "v" {
-			return tn.Voice
+			if _, seen := lengths[tn.Voice]; !seen {
+				order = append(order, tn.Voice)
+			}
+			lengths[tn.Voice] += textLen(tn.Children)
 		}
 	}
-	return ""
+	for _, wantBold := range []bool{false, true} {
+		for _, v := range order {
+			if styles[v].Bold == wantBold && lengths[v] > bestLen {
+				best, bestLen = v, lengths[v]
+			}
+		}
+		if best != "" {
+			return best
+		}
+	}
+	return best
+}
+
+// textLen counts the visible (non-whitespace) characters under a node list.
+func textLen(nodes []Node) int {
+	total := 0
+	for _, n := range nodes {
+		switch t := n.(type) {
+		case *TextNode:
+			total += len(strings.Join(strings.Fields(t.Text), ""))
+		case *TagNode:
+			total += textLen(t.Children)
+		}
+	}
+	return total
 }
 
 // renderNodesASS produces the ASS Text field for a cue, including any leading
@@ -112,6 +146,10 @@ func renderNodesASS(nodes []Node, dominant string, styles, classes map[string]Cu
 	}
 
 	state := formatState{color: lineStyleColor(dominant, styles)}
+	if st, ok := styles[dominant]; ok {
+		state.bold = st.Bold
+		state.italic = st.Italic
+	}
 	renderNodesASSInner(&b, nodes, dominant, styles, classes, state)
 	return b.String()
 }
@@ -121,8 +159,12 @@ func renderNodesASS(nodes []Node, dominant string, styles, classes map[string]Cu
 // that wipe surrounding <b>/<i>/<u>/colour state.
 type formatState struct {
 	color  string // active ASS primary colour, e.g. "&H00FFFFFF&"
-	bold   bool
-	italic bool
+	bold   bool   // effective bold (line style, voice/class style or <b>)
+	italic bool   // effective italic (line style, voice/class style or <i>)
+	// tagBold/tagItalic record explicit <b>/<i> ancestors. A voice span
+	// replaces the line style's bold/italic but must keep these.
+	tagBold   bool
+	tagItalic bool
 }
 
 // cueSettingsOverride renders the ASS override block for the cue's line/position/align
@@ -201,40 +243,42 @@ func renderNodesASSInner(
 		case *TagNode:
 			switch n.Tag {
 			case "v":
-				if n.Voice == dominant {
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, state)
-				} else if style, ok := styles[n.Voice]; ok {
-					writeStyleSpan(b, style, state, func(inner formatState) {
-						renderNodesASSInner(b, n.Children, dominant, styles, classes, inner)
-					})
-				} else {
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, state)
-				}
+				// A voice span sets its own colour/bold/italic rather than
+				// layering on top of the line's (dominant voice) style:
+				// sibling voices in one cue don't inherit from each other.
+				// For the dominant voice this resolves to the line style, so
+				// nothing is emitted.
+				inner := voiceState(styles[n.Voice], state)
+				writeSpan(b, state, inner, func(inner formatState) {
+					renderNodesASSInner(b, n.Children, dominant, styles, classes, inner)
+				})
 			case "c":
 				style, ok := mergeClassStyles(n.Classes, classes)
 				if !ok {
 					renderNodesASSInner(b, n.Children, dominant, styles, classes, state)
 					break
 				}
-				writeStyleSpan(b, style, state, func(inner formatState) {
+				inner := state
+				if style.Color != "" {
+					inner.color = rgbToASS(style.Color)
+				}
+				inner.bold = state.bold || style.Bold
+				inner.italic = state.italic || style.Italic
+				writeSpan(b, state, inner, func(inner formatState) {
 					renderNodesASSInner(b, n.Children, dominant, styles, classes, inner)
 				})
 			case "i":
-				if state.italic {
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, state)
-				} else {
-					b.WriteString("{\\i1}")
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, formatState{color: state.color, bold: state.bold, italic: true})
-					b.WriteString("{\\i0}")
-				}
+				inner := state
+				inner.italic, inner.tagItalic = true, true
+				writeSpan(b, state, inner, func(inner formatState) {
+					renderNodesASSInner(b, n.Children, dominant, styles, classes, inner)
+				})
 			case "b":
-				if state.bold {
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, state)
-				} else {
-					b.WriteString("{\\b1}")
-					renderNodesASSInner(b, n.Children, dominant, styles, classes, formatState{color: state.color, bold: true, italic: state.italic})
-					b.WriteString("{\\b0}")
-				}
+				inner := state
+				inner.bold, inner.tagBold = true, true
+				writeSpan(b, state, inner, func(inner formatState) {
+					renderNodesASSInner(b, n.Children, dominant, styles, classes, inner)
+				})
 			case "u":
 				b.WriteString("{\\u1}")
 				renderNodesASSInner(b, n.Children, dominant, styles, classes, state)
@@ -271,52 +315,47 @@ func mergeClassStyles(classNames []string, classes map[string]CueStyle) (CueStyl
 	return merged, any
 }
 
-// writeStyleSpan emits the open override for a voice or class span, runs body
-// with the updated format state, then emits the close override that restores
-// exactly the attributes this span changed.
-func writeStyleSpan(b *strings.Builder, style CueStyle, outer formatState, body func(inner formatState)) {
+// voiceState returns the formatting for text inside a voice span: the voice's
+// own colour (white if it has none), bold and italic, plus any explicit <b>/<i>
+// ancestors.
+func voiceState(style CueStyle, outer formatState) formatState {
 	inner := outer
-	var open strings.Builder
-	open.WriteByte('{')
+	inner.color = "&H00FFFFFF&"
 	if style.Color != "" {
-		newColor := rgbToASS(style.Color)
-		if newColor != outer.color {
-			open.WriteString("\\c")
-			open.WriteString(newColor)
-			inner.color = newColor
-		}
+		inner.color = rgbToASS(style.Color)
 	}
-	if style.Bold && !outer.bold {
-		open.WriteString("\\b1")
-		inner.bold = true
-	}
-	if style.Italic && !outer.italic {
-		open.WriteString("\\i1")
-		inner.italic = true
-	}
-	if open.Len() > 1 {
-		open.WriteByte('}')
-		b.WriteString(open.String())
-	}
+	inner.bold = style.Bold || outer.tagBold
+	inner.italic = style.Italic || outer.tagItalic
+	return inner
+}
 
+// writeSpan emits the overrides that move from outer to inner formatting, runs
+// body, then emits the overrides that restore outer. Attributes are switched in
+// both directions (\b1 and \b0), so a non-bold span inside a bold line style
+// really is non-bold.
+func writeSpan(b *strings.Builder, outer, inner formatState, body func(inner formatState)) {
+	b.WriteString(diffOverride(outer, inner))
 	body(inner)
+	b.WriteString(diffOverride(inner, outer))
+}
 
-	var close strings.Builder
-	close.WriteByte('{')
-	if inner.color != outer.color {
-		close.WriteString("\\c")
-		close.WriteString(outer.color)
+// diffOverride renders the ASS override block that changes from to to.
+// Returns "" when nothing differs.
+func diffOverride(from, to formatState) string {
+	var o strings.Builder
+	if to.color != from.color {
+		o.WriteString("\\c" + to.color)
 	}
-	if inner.bold != outer.bold {
-		close.WriteString("\\b0")
+	if to.bold != from.bold {
+		o.WriteString(map[bool]string{true: "\\b1", false: "\\b0"}[to.bold])
 	}
-	if inner.italic != outer.italic {
-		close.WriteString("\\i0")
+	if to.italic != from.italic {
+		o.WriteString(map[bool]string{true: "\\i1", false: "\\i0"}[to.italic])
 	}
-	if close.Len() > 1 {
-		close.WriteByte('}')
-		b.WriteString(close.String())
+	if o.Len() == 0 {
+		return ""
 	}
+	return "{" + o.String() + "}"
 }
 
 // escapeASSText protects cue text from being interpreted as ASS override blocks
